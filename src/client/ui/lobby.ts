@@ -6,6 +6,7 @@ import { BODY_COLORS } from '../../shared/constants';
 import type { CharacterConfig, PlayerInfo, Progression, WorldState } from '../../shared/protocol';
 import { Connection } from '../net/connection';
 import { getStoredToken, keepSessionAlive, storeSession, type OwnConnState } from '../net/session';
+import { Game } from '../game/Game';
 
 const RECENT_ROOMS_KEY = 'willowmere:recentRooms';
 const NAME_KEY = 'willowmere:name';
@@ -27,16 +28,6 @@ interface RecentRoom {
   ts: number;
 }
 
-// Character creator doesn't exist yet (Phase 3); everyone is a rabbit for now.
-function placeholderCharacter(): CharacterConfig {
-  return {
-    species: 'rabbit',
-    bodyColor: BODY_COLORS[0],
-    accentColor: BODY_COLORS[1],
-    accessory: 'none',
-  };
-}
-
 function loadRecentRooms(): RecentRoom[] {
   try {
     const raw = localStorage.getItem(RECENT_ROOMS_KEY);
@@ -54,7 +45,7 @@ function saveRecentRoom(code: string): void {
   localStorage.setItem(RECENT_ROOMS_KEY, JSON.stringify(rooms.slice(0, RECENT_ROOMS_MAX)));
 }
 
-export function mountLobby(uiRoot: HTMLElement, onSession: (session: LobbySession) => void): void {
+export function mountLobby(uiRoot: HTMLElement, game: Game, onSession: (session: LobbySession) => void): void {
   const root = document.createElement('div');
   root.className = 'lobby';
   uiRoot.appendChild(root);
@@ -162,31 +153,40 @@ export function mountLobby(uiRoot: HTMLElement, onSession: (session: LobbySessio
     const name = currentName();
     localStorage.setItem(NAME_KEY, name);
     setError('');
-    pendingKind = 'create';
-    setBusy(true);
 
-    const character = placeholderCharacter();
-    const conn = new Connection();
-    const unsub = conn.onMessage((msg) => {
-      if (msg.t === 'room_created') {
-        unsub();
-        saveRecentRoom(msg.code);
-        storeSession(msg.code, msg.token, msg.you.id);
-        enterRoom({ conn, code: msg.code, you: msg.you, peer: null, world: msg.world, prog: msg.prog, name, character });
-      } else if (msg.t === 'join_error') {
-        unsub();
-        setBusy(false);
-        setError(errorForReason(msg.reason));
-        conn.close();
-      }
-    });
-    conn.connect();
-    // Fire once the socket is open; ws send() before OPEN is silently dropped.
-    const offStatus = conn.onStatus((status) => {
-      if (status === 'open') {
-        offStatus();
-        conn.send({ t: 'create_room', name, character });
-      }
+    const cardEl = root.querySelector('.lobby-card') as HTMLDivElement;
+    if (cardEl) cardEl.style.display = 'none';
+
+    import('./creator').then(({ mountCreator }) => {
+      mountCreator(uiRoot, game, (character) => {
+        if (cardEl) cardEl.style.display = 'flex';
+        pendingKind = 'create';
+        setBusy(true);
+
+        const conn = new Connection();
+        const unsub = conn.onMessage((msg) => {
+          if (msg.t === 'room_created') {
+            unsub();
+            saveRecentRoom(msg.code);
+            storeSession(msg.code, msg.token, msg.you.id);
+            enterRoom({ conn, code: msg.code, you: msg.you, peer: null, world: msg.world, prog: msg.prog, name, character });
+          } else if (msg.t === 'join_error') {
+            unsub();
+            setBusy(false);
+            setError(errorForReason(msg.reason));
+            conn.close();
+          }
+        });
+        conn.connect();
+        const offStatus = conn.onStatus((status) => {
+          if (status === 'open') {
+            offStatus();
+            conn.send({ t: 'create_room', name, character });
+          }
+        });
+      }, () => {
+        if (cardEl) cardEl.style.display = 'flex';
+      });
     });
   }
 
@@ -200,33 +200,40 @@ export function mountLobby(uiRoot: HTMLElement, onSession: (session: LobbySessio
     const name = currentName();
     localStorage.setItem(NAME_KEY, name);
     setError('');
-    pendingKind = 'join';
-    setBusy(true);
 
-    const character = placeholderCharacter();
-    const conn = new Connection();
-    const unsub = conn.onMessage((msg) => {
-      if (msg.t === 'joined') {
-        unsub();
-        saveRecentRoom(msg.code);
-        storeSession(msg.code, msg.token, msg.you.id);
-        enterRoom({ conn, code: msg.code, you: msg.you, peer: msg.peer, world: msg.world, prog: msg.prog, name, character });
-      } else if (msg.t === 'join_error') {
-        unsub();
-        setBusy(false);
-        setError(errorForReason(msg.reason));
-        conn.close();
-      }
-    });
-    conn.connect();
-    const offStatus = conn.onStatus((status) => {
-      if (status === 'open') {
-        offStatus();
-        // Include a saved token for this code if we have one (fresh manual
-        // typed code usually won't; a recent-rooms chip often will) so
-        // rejoining an old room reclaims the same seat/identity.
-        conn.send({ t: 'join_room', code, name, character, token: getStoredToken(code) });
-      }
+    const cardEl = root.querySelector('.lobby-card') as HTMLDivElement;
+    if (cardEl) cardEl.style.display = 'none';
+
+    import('./creator').then(({ mountCreator }) => {
+      mountCreator(uiRoot, game, (character) => {
+        if (cardEl) cardEl.style.display = 'flex';
+        pendingKind = 'join';
+        setBusy(true);
+
+        const conn = new Connection();
+        const unsub = conn.onMessage((msg) => {
+          if (msg.t === 'joined') {
+            unsub();
+            saveRecentRoom(msg.code);
+            storeSession(msg.code, msg.token, msg.you.id);
+            enterRoom({ conn, code: msg.code, you: msg.you, peer: msg.peer, world: msg.world, prog: msg.prog, name, character });
+          } else if (msg.t === 'join_error') {
+            unsub();
+            setBusy(false);
+            setError(errorForReason(msg.reason));
+            conn.close();
+          }
+        });
+        conn.connect();
+        const offStatus = conn.onStatus((status) => {
+          if (status === 'open') {
+            offStatus();
+            conn.send({ t: 'join_room', code, name, character, token: getStoredToken(code) });
+          }
+        });
+      }, () => {
+        if (cardEl) cardEl.style.display = 'flex';
+      });
     });
   }
 
