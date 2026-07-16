@@ -11,6 +11,8 @@ import { InputSystem } from './systems/input';
 import { CameraSystem } from './systems/camera';
 import { MovementSystem } from './systems/movement';
 import { EmoteSystem } from './systems/emotes';
+import { InteractionSystem } from './systems/interaction';
+import { CoopSystem } from './systems/coop';
 
 const canvas = document.getElementById('game') as HTMLCanvasElement;
 const uiRoot = document.getElementById('ui-root') as HTMLElement;
@@ -51,6 +53,7 @@ function spawnGame(session: LobbySession): void {
 
   const moveSys = new MovementSystem(local, inputSys, cameraSys, world);
   game.addSystem(moveSys);
+  game.scene.userData.moveSys = moveSys; // store reference for co-op forces
 
   const emoteSys = new EmoteSystem(
     local,
@@ -62,6 +65,21 @@ function spawnGame(session: LobbySession): void {
     () => session.peer,
   );
   game.addSystem(emoteSys);
+  game.scene.userData.emoteSys = emoteSys;
+
+  const interactSys = new InteractionSystem(local, inputSys);
+  game.addSystem(interactSys);
+
+  const coopSys = new CoopSystem(
+    local,
+    () => partner,
+    inputSys,
+    conn,
+    interactSys,
+    session.you,
+  );
+  game.addSystem(coopSys);
+  coopSys.setupScene(game);
 
   let partner: THREE.Group | null = null;
   const remote = new RemoteStateBuffer();

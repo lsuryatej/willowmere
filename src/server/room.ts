@@ -14,6 +14,8 @@ import {
   WEATHER_KINDS,
   WEATHER_MAX_SEC,
   WEATHER_MIN_SEC,
+  ZONES,
+  SIMUL_WINDOW_MS,
   type Weather,
 } from '../shared/constants';
 import {
@@ -33,20 +35,19 @@ import { loadRoom, saveRoomDebounced, type PersistedRoom, type PersistedSeat } f
 const WS_OPEN = 1;
 
 // Overridable so scripts/nettest.mjs can shrink the grace window to test
-// expiry without a 2-minute wait.
-const GRACE_MS = Number(process.env.WILLOWMERE_GRACE_MS) || RECONNECT_GRACE_MS;
+// expiry behavior synchronously.
+export let graceMs = Number(process.env.WILLOWMERE_GRACE_MS) || RECONNECT_GRACE_MS;
+export function setGraceMs(v: number): void {
+  graceMs = v;
+}
 
-// A seat is a reserved identity slot, not a live connection. Disconnecting
-// nulls `ws` and stamps `disconnectedAt`, but the seat (playerId/token/info)
-// stays reserved for GRACE_MS so the same player can reclaim it with their
-// token. Only after the grace window (or a zombie socket) does the seat free
-// up for a genuinely new player.
 interface Seat {
   playerId: string;
   token: string;
   info: PlayerInfo;
   ws: WebSocket | null;
   disconnectedAt: number | null;
+  position?: [number, number, number];
 }
 
 export function defaultProgression(): Progression {
@@ -76,16 +77,147 @@ export function generateRoomCode(exists: (code: string) => boolean): string {
   return code;
 }
 
-// Light validation hook for `event` messages, extended in later phases (e.g.
-// Phase 4 checks both players are actually near a crank/watering spot before
-// letting the event mutate world flags). Phase 1 just passes everything
-// through so relay/UI can be built and tested end to end.
 export function validateEvent(
-  _room: Room,
-  _fromId: string,
-  _kind: string,
-  _data: Record<string, unknown>,
+  room: Room,
+  fromId: string,
+  kind: string,
+  data: Record<string, unknown>,
 ): boolean {
+  const seat = room.seats.find((s) => s?.playerId === fromId);
+  if (!seat) return false;
+  const p = seat.position || [0, 0, 0];
+
+  const distTo = (tx: number, tz: number) => {
+    const dx = p[0] - tx;
+    const dz = p[2] - tz;
+    return Math.sqrt(dx * dx + dz * dz);
+  };
+
+  switch (kind) {
+    case 'coop/bridge_crank': {
+      const side = data.side as 'west' | 'east';
+      const crankX = side === 'west' ? ZONES.riverX - 5.0 : ZONES.riverX + 5.0;
+      if (distTo(crankX, ZONES.bridge.z) > 4.5) return false;
+
+      const now = Date.now();
+      if (side === 'west') room.westCrankTime = now;
+      else room.eastCrankTime = now;
+
+      if (Math.abs(room.westCrankTime - room.eastCrankTime) <= SIMUL_WINDOW_MS) {
+        room.world.flags.bridgeLowered = true;
+        room.markDirty();
+        room.broadcast({ t: 'world', world: room.world });
+      } else {
+        room.broadcast({ t: 'event', ev: { kind: 'coop/bridge_wobble', from: fromId, data: { side } } });
+      }
+      return true;
+    }
+    case 'coop/flower_water': {
+      const spot = data.spot as 'A' | 'B';
+      const spotX = spot === 'A' ? ZONES.giantFlower.x - 1.2 : ZONES.giantFlower.x + 1.2;
+      if (distTo(spotX, ZONES.giantFlower.z) > 4.0) return false;
+
+      const now = Date.now();
+      if (spot === 'A') room.waterATime = now;
+      else room.waterBTime = now;
+
+      if (Math.abs(room.waterATime - room.waterBTime) <= SIMUL_WINDOW_MS) {
+        room.world.flags.flowerBloomed = true;
+        room.markDirty();
+        room.broadcast({ t: 'world', world: room.world });
+      } else {
+        setTimeout(() => {
+          if (Math.abs(room.waterATime - room.waterBTime) > SIMUL_WINDOW_MS) {
+            room.broadcast({ t: 'event', ev: { kind: 'coop/flower_sneeze', from: fromId, data: { fromId } } });
+          }
+        }, SIMUL_WINDOW_MS + 50);
+      }
+      return true;
+    }
+    case 'coop/fish_cast': {
+      if (distTo(ZONES.fishingSpot.x, ZONES.fishingSpot.z) > 5.0) return false;
+      room.fishCastTime.set(fromId, Date.now());
+      return true;
+    }
+    case 'coop/fish_reel': {
+      if (distTo(ZONES.fishingSpot.x, ZONES.fishingSpot.z) > 5.0) return false;
+      const now = Date.now();
+      const castTime = room.fishCastTime.get(fromId) || 0;
+      room.fishCastTime.delete(fromId);
+
+      const partnerSeat = room.seats.find((s) => s && s.playerId !== fromId);
+      const partnerId = partnerSeat?.playerId || '';
+      
+      const timeDiff = Math.abs(now - room.lastFishReelTime);
+      if (timeDiff <= 400 && room.lastFishReelPlayer === partnerId) {
+        room.broadcast({ t: 'event', ev: { kind: 'coop/fish_rare', from: fromId, data: { playerIdA: fromId, playerIdB: partnerId } } });
+        room.prog.stickers++;
+        room.markDirty();
+      } else {
+        room.lastFishReelTime = now;
+        room.lastFishReelPlayer = fromId;
+
+        const duration = now - castTime;
+        if (duration > 2000 && duration < 7000) {
+          room.broadcast({ t: 'event', ev: { kind: 'coop/fish_common', from: fromId, data: { fromId } } });
+        } else {
+          room.broadcast({ t: 'event', ev: { kind: 'coop/fish_junk', from: fromId, data: { fromId } } });
+        }
+      }
+      return true;
+    }
+    case 'coop/seesaw_sit': {
+      if (distTo(ZONES.seesaw.x, ZONES.seesaw.z) > 4.5) return false;
+      const side = data.side as 'east' | 'west';
+      
+      if (room.seesawSitterId && room.seesawSitterId !== fromId && room.seesawSide !== side) {
+        room.broadcast({ t: 'event', ev: { kind: 'coop/seesaw_launch', from: fromId, data: { side: room.seesawSide } } });
+        room.seesawSitterId = fromId;
+        room.seesawSide = side;
+      } else {
+        room.seesawSitterId = fromId;
+        room.seesawSide = side;
+      }
+      return true;
+    }
+    case 'coop/seesaw_leave': {
+      if (room.seesawSitterId === fromId) {
+        room.seesawSitterId = null;
+        room.seesawSide = null;
+      }
+      return true;
+    }
+    case 'coop/sleep_vote': {
+      if (distTo(ZONES.campfire.x, ZONES.campfire.z) > 7.0) return false;
+      room.sleepVotedIds.add(fromId);
+
+      const activeSeats = room.seats.filter((s) => s && s.ws !== null);
+      if (room.sleepVotedIds.size >= activeSeats.length) {
+        room.sleepVotedIds.clear();
+        room.world.timeOfDay = 0.28;
+        room.broadcast({ t: 'world', world: room.world });
+        room.markDirty();
+      }
+      return true;
+    }
+    case 'coop/note_pin': {
+      const nx = data.x as number;
+      const nz = data.z as number;
+      if (distTo(nx, nz) > 5.0) return false;
+      room.broadcast({ t: 'event', ev: { kind: 'coop/note_pinned', from: fromId, data } });
+      return true;
+    }
+    case 'coop/crown_weave': {
+      const activePartner = room.seats.find((s) => s && s.playerId !== fromId);
+      if (!activePartner) return false;
+      const p2 = activePartner.position || [0, 0, 0];
+      const dist = Math.sqrt((p[0] - p2[0]) ** 2 + (p[2] - p2[2]) ** 2);
+      if (dist > 3.0) return false;
+
+      room.broadcast({ t: 'event', ev: { kind: 'coop/crown_weave', from: fromId, data: { fromId } } });
+      return true;
+    }
+  }
   return true;
 }
 
@@ -98,6 +230,18 @@ export class Room {
   readonly seats: (Seat | null)[] = [null, null];
   world: WorldState;
   prog: Progression;
+
+  // Phase 4 activity tracking
+  westCrankTime = 0;
+  eastCrankTime = 0;
+  waterATime = 0;
+  waterBTime = 0;
+  fishCastTime = new Map<string, number>();
+  lastFishReelTime = 0;
+  lastFishReelPlayer = '';
+  seesawSitterId: string | null = null;
+  seesawSide: 'east' | 'west' | null = null;
+  sleepVotedIds = new Set<string>();
 
   private everHadTwo = false;
   private weatherTimerSec: number;
@@ -192,7 +336,7 @@ export class Room {
         seat.ws = null;
         seat.disconnectedAt = now;
       }
-      if (seat.ws === null && seat.disconnectedAt !== null && now - seat.disconnectedAt > GRACE_MS) {
+      if (seat.ws === null && seat.disconnectedAt !== null && now - seat.disconnectedAt > graceMs) {
         this.seats[i] = null;
       }
     }
@@ -300,6 +444,7 @@ export class Room {
   relayState(fromWs: WebSocket, s: PlayerState): void {
     const seat = this.seats.find((sl) => sl?.ws === fromWs);
     if (!seat) return;
+    seat.position = s.p;
     this.broadcast({ t: 'peer_state', id: seat.playerId, s }, fromWs);
   }
 
